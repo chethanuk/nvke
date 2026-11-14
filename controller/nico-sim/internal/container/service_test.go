@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -105,5 +106,53 @@ esac
 		require.Equal(t, "192.0.2.10", got.instance.GetInterfaces()[0].GetIpAddresses()[0])
 	case <-time.After(2 * time.Second):
 		t.Fatal("instance creation waited for the bootstrap gate")
+	}
+}
+
+// The fuse-overlayfs snapshotter keeps its data in /var/lib/containerd-fuse-overlayfs,
+// but containerd reports /var/lib/containerd/io.containerd.snapshotter.v1.fuse-overlayfs
+// as the image filesystem, so kubelet image stats fail unless that path resolves.
+func TestUnit_MockNodeEntrypoint_LinksSnapshotterImageFs(t *testing.T) {
+	type parameters struct {
+		existingDir bool
+		runs        int
+	}
+	tests := map[string]parameters{
+		"fresh node gets the link":                  {runs: 1},
+		"restart keeps the link":                    {runs: 2},
+		"existing directory is left without a link": {existingDir: true, runs: 2},
+	}
+	before, _, found := strings.Cut(mockNodeEntrypoint, "\nexec ")
+	require.True(t, found, "entrypoint must end by exec'ing init")
+	var lines []string
+	for line := range strings.SplitSeq(before, "\n") {
+		if strings.Contains(line, "containerd") {
+			lines = append(lines, line)
+		}
+	}
+	for name, params := range tests {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			script := "set -e\n" + strings.ReplaceAll(strings.Join(lines, "\n"), "/var/lib/", root+"/")
+			imageFs := filepath.Join(root, "containerd", "io.containerd.snapshotter.v1.fuse-overlayfs")
+			if params.existingDir {
+				require.NoError(t, os.MkdirAll(imageFs, 0o755))
+			}
+			for range params.runs {
+				out, err := exec.CommandContext(t.Context(), "sh", "-c", script).CombinedOutput()
+				require.NoError(t, err, string(out))
+			}
+			info, err := os.Stat(imageFs)
+			require.NoError(t, err, "kubelet stats the reported image filesystem")
+			require.True(t, info.IsDir())
+			if params.existingDir {
+				_, err := os.Lstat(filepath.Join(imageFs, "containerd-fuse-overlayfs"))
+				require.ErrorIs(t, err, os.ErrNotExist, "no link nested inside an existing directory")
+				return
+			}
+			target, err := os.Readlink(imageFs)
+			require.NoError(t, err)
+			require.Equal(t, filepath.Join(root, "containerd-fuse-overlayfs"), target)
+		})
 	}
 }

@@ -26,6 +26,13 @@ const (
 	mockBootIDPath     = mockBootIDDir + "/boot-id"
 	mockNextBootIDPath = mockBootIDDir + "/next-boot-id"
 
+	// With the fuse-overlayfs snapshotter, containerd reports this path as the
+	// image filesystem but keeps the data in fuseOverlayfsRoot, so kubelet image
+	// stats fail unless the path resolves. Skip the link if the path already exists,
+	// because ln -sfn would nest a link inside an existing directory.
+	fuseOverlayfsRoot    = "/var/lib/containerd-fuse-overlayfs"
+	fuseOverlayfsImageFs = "/var/lib/containerd/io.containerd.snapshotter.v1.fuse-overlayfs"
+
 	// Docker containers share the host kernel's boot ID. This wrapper gives each
 	// mock node a persistent boot ID and installs a staged replacement before
 	// kubelet starts, so restarting the container looks like a real reboot to
@@ -39,6 +46,8 @@ if [ ! -f ` + mockBootIDPath + ` ]; then
   cat /proc/sys/kernel/random/uuid > ` + mockBootIDPath + `
 fi
 mount --bind ` + mockBootIDPath + ` /proc/sys/kernel/random/boot_id
+mkdir -p /var/lib/containerd ` + fuseOverlayfsRoot + `
+[ -e ` + fuseOverlayfsImageFs + ` ] || ln -s ` + fuseOverlayfsRoot + ` ` + fuseOverlayfsImageFs + `
 exec /usr/local/bin/entrypoint /sbin/init`
 
 	labelManaged                = "nvidia.com/nico-containers.managed"
