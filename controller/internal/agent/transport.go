@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"sync"
 
 	"github.com/spiffe/go-spiffe/v2/spiffegrpc/grpccredentials"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
@@ -45,6 +46,13 @@ type Transport struct {
 	// externalClientCertificateNewURN carries the new-form controller URN. It is
 	// optional: nil means every node is dialed with externalClientCertificate.
 	externalClientCertificateNewURN *tls.Certificate
+
+	// x509Source is shared by every SPIFFE dial so the controller holds one
+	// Workload API stream instead of one per node connection. sourceMu guards
+	// it and sourceClosed, which is set once the transport context ends.
+	sourceMu     sync.Mutex
+	x509Source   *workloadapi.X509Source
+	sourceClosed bool
 }
 
 // NewTransport builds the node-agent transport for this deployment. When
@@ -99,14 +107,58 @@ func NewTransport(
 		}
 	}
 
-	return &Transport{
+	t := &Transport{
 		cfg:                             cfg,
 		trustDomain:                     trustDomain,
 		tlsJWTVerifier:                  tlsJWTVerifier,
 		logger:                          tlsJWTLogger,
 		externalClientCertificate:       externalClientCertificate,
 		externalClientCertificateNewURN: newURNCertificate,
-	}, nil
+	}
+
+	if cfg.SpiffeEnabled {
+		// A SPIRE agent that is not ready yet must not fail startup: the
+		// source is created on the first SPIFFE dial instead.
+		initCtx, cancel := context.WithTimeout(ctx, cfg.SpireAgentStartupTimeout)
+		if _, err := t.sharedX509Source(initCtx); err != nil {
+			logger.Warn("SPIFFE X509 source unavailable at startup; retrying on the next dial", "error", err)
+		}
+		cancel()
+		context.AfterFunc(ctx, t.closeX509Source)
+	}
+
+	return t, nil
+}
+
+// sharedX509Source returns the transport's X509 source, creating it on first
+// use. A failed creation is not cached, so the next dial retries.
+func (t *Transport) sharedX509Source(ctx context.Context) (*workloadapi.X509Source, error) {
+	t.sourceMu.Lock()
+	defer t.sourceMu.Unlock()
+	if t.sourceClosed {
+		return nil, errors.New("node-agent transport is closed")
+	}
+	if t.x509Source != nil {
+		return t.x509Source, nil
+	}
+	// WithClientOptions makes the source own its Workload API client, so
+	// closing the source closes the client too.
+	source, err := workloadapi.NewX509Source(ctx, workloadapi.WithClientOptions(workloadapi.WithAddr(t.cfg.SpiffeEndpointSocket)))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create SPIFFE X509 source: %w", err)
+	}
+	t.x509Source = source
+	return source, nil
+}
+
+func (t *Transport) closeX509Source() {
+	t.sourceMu.Lock()
+	defer t.sourceMu.Unlock()
+	t.sourceClosed = true
+	if t.x509Source != nil {
+		_ = t.x509Source.Close()
+		t.x509Source = nil
+	}
 }
 
 // Dial opens a connection to the node's agent and returns it with the cleanup
@@ -135,11 +187,10 @@ func (t *Transport) Dial(ctx context.Context, node db.Node) (*grpc.ClientConn, f
 	case !node.SpiffeEnabled:
 		baseTransportCredentials = insecure.NewCredentials()
 	default:
-		spiffeCredentials, spiffeCloseFuncs, err := t.spiffeTransportCredentials(ctx, node)
+		spiffeCredentials, err := t.spiffeTransportCredentials(ctx, node)
 		if err != nil {
 			return nil, nil, err
 		}
-		closeFuncs = append(closeFuncs, spiffeCloseFuncs...)
 		baseTransportCredentials = spiffeCredentials
 		baseSupportsTLSJWT = true
 	}
@@ -218,9 +269,9 @@ func (t *Transport) externalTLSConfig(node db.Node) *tls.Config {
 func (t *Transport) spiffeTransportCredentials(
 	ctx context.Context,
 	node db.Node,
-) (credentials.TransportCredentials, []func() error, error) {
+) (credentials.TransportCredentials, error) {
 	if t.trustDomain == "" {
-		return nil, nil, fmt.Errorf("trust domain is required for SPIFFE authentication")
+		return nil, fmt.Errorf("trust domain is required for SPIFFE authentication")
 	}
 
 	expectedID, err := spiffeid.FromString(node.GetSpiffeID(
@@ -229,26 +280,17 @@ func (t *Transport) spiffeTransportCredentials(
 		t.cfg.NodeAgent.TLSJWT.SubjectService,
 	))
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to parse node SPIFFE ID: %w", err)
+		return nil, fmt.Errorf("failed to parse node SPIFFE ID: %w", err)
 	}
 
-	workloadClient, err := workloadapi.New(ctx, workloadapi.WithAddr(t.cfg.SpiffeEndpointSocket))
+	x509Source, err := t.sharedX509Source(ctx)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to create SPIFFE workload API client: %w", err)
+		return nil, err
 	}
-	closeFuncs := make([]func() error, 0, 2)
-	closeFuncs = append(closeFuncs, workloadClient.Close)
-
-	x509Source, err := workloadapi.NewX509Source(ctx, workloadapi.WithClient(workloadClient))
-	if err != nil {
-		_ = workloadClient.Close()
-		return nil, nil, fmt.Errorf("failed to create SPIFFE X509 source: %w", err)
-	}
-	closeFuncs = append(closeFuncs, x509Source.Close)
 
 	return grpccredentials.MTLSClientCredentials(
 		x509Source,
 		x509Source,
 		tlsconfig.AuthorizeID(expectedID),
-	), closeFuncs, nil
+	), nil
 }
