@@ -4,11 +4,14 @@
 package server
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	pathpkg "path"
 	"time"
 
@@ -215,6 +218,21 @@ func NewServer(
 		Addr:              cfg.ServerListenAddress,
 		Handler:           handler,
 		ReadHeaderTimeout: ReadHeaderTimeout,
+	}
+	if cfg.ServerTLSClientCAFile != "" {
+		pem, err := os.ReadFile(cfg.ServerTLSClientCAFile)
+		if err != nil {
+			return nil, fmt.Errorf("read SERVER_TLS_CLIENT_CA_FILE: %w", err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("SERVER_TLS_CLIENT_CA_FILE %q has no PEM certificates", cfg.ServerTLSClientCAFile)
+		}
+		srv.TLSConfig = &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			ClientCAs:  pool,
+			ClientAuth: tls.RequireAndVerifyClientCert,
+		}
 	}
 
 	return srv, nil

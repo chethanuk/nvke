@@ -703,8 +703,12 @@ func main() {
 
 	// Start the HTTP server in a goroutine
 	g.Go(func() error {
-		logger.Info("Starting HTTP server")
-		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		logger.Info("Starting HTTP server", "tls", cfg.ServerTLSCertFile != "", "clientCA", cfg.ServerTLSClientCAFile != "")
+		serve := httpServer.ListenAndServe
+		if cfg.ServerTLSCertFile != "" {
+			serve = func() error { return httpServer.ListenAndServeTLS(cfg.ServerTLSCertFile, cfg.ServerTLSKeyFile) }
+		}
+		if err := serve(); err != nil && err != http.ErrServerClosed {
 			logger.Error("HTTP server encountered an error", "error", err)
 			return err
 		}
